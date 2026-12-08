@@ -199,20 +199,42 @@ def pick_availability_domain(identity):
 
 
 def pick_subnet(network):
+    """Select and validate a public subnet with an Internet Gateway route."""
     if SUBNET_OCID:
-        return SUBNET_OCID
-    subnets = oci.pagination.list_call_get_all_results(
-        network.list_subnets, compartment_id=COMPARTMENT, lifecycle_state="AVAILABLE"
-    ).data
-    public = [s for s in subnets if not s.prohibit_public_ip_on_vnic]
-    # A public subnet is only reachable if its route table points at an internet gateway.
-    usable = [s for s in public if has_internet_route(network, s.route_table_id)]
-    if not usable:
-        fail("No public subnet with an internet gateway found. In the OCI console: "
-             "Networking > Virtual Cloud Networks > Start VCN Wizard > "
-             "'Create VCN with Internet Connectivity'.")
-    log(f"Internet-connected public subnet found ({len(usable)} available, using the first).")
-    return usable[0].id
+        try:
+            subnet = network.get_subnet(SUBNET_OCID).data
+        except oci.exceptions.ServiceError as err:
+            fail("Unable to read OCI_SUBNET_OCID: " + describe_error(err))
+    else:
+        subnets = oci.pagination.list_call_get_all_results(
+            network.list_subnets, compartment_id=COMPARTMENT, lifecycle_state="AVAILABLE"
+        ).data
+        candidates = [
+            s for s in subnets
+            if s.lifecycle_state == "AVAILABLE" and not s.prohibit_public_ip_on_vnic
+        ]
+        subnet = next(
+            (s for s in candidates if has_internet_route(network, s.route_table_id)),
+            None,
+        )
+        if subnet is None:
+            fail(
+                "No public subnet with an Internet Gateway route was found. "
+                "Check the VCN, subnet access, route table, and Internet Gateway."
+            )
+
+    if subnet.lifecycle_state != "AVAILABLE":
+        fail("The configured subnet is not AVAILABLE.")
+    if subnet.compartment_id != COMPARTMENT:
+        fail("OCI_SUBNET_OCID is not in OCI_COMPARTMENT_OCID.")
+    if subnet.prohibit_public_ip_on_vnic:
+        fail("The configured subnet prohibits public IPv4 assignment.")
+    if not has_internet_route(network, subnet.route_table_id):
+        fail("The configured subnet route table has no 0.0.0.0/0 Internet Gateway route.")
+
+    log("Configured public subnet and Internet Gateway route verified.")
+    mask(subnet.id)
+    return subnet.id
 
 
 def has_internet_route(network, route_table_id):
@@ -244,7 +266,8 @@ def pick_image(compute):
     return chosen.id
 
 
-def public_ip_of(compute, network, instance_id):
+def public_ip_details(compute, network, instance_id):
+    """Return (public_ip, subnet_id) for an attached VNIC, or (None, None)."""
     atts = compute.list_vnic_attachments(
         compartment_id=COMPARTMENT, instance_id=instance_id
     ).data
@@ -252,8 +275,19 @@ def public_ip_of(compute, network, instance_id):
         if att.lifecycle_state == "ATTACHED":
             vnic = network.get_vnic(att.vnic_id).data
             if vnic.public_ip:
-                return vnic.public_ip
-    return None
+                return vnic.public_ip, vnic.subnet_id
+    return None, None
+
+
+def wait_for_public_ip(compute, network, instance_id, timeout=120):
+    """Allow OCI a short period to publish the VNIC's ephemeral public IPv4."""
+    end = time.time() + timeout
+    while time.time() < end:
+        ip, subnet_id = public_ip_details(compute, network, instance_id)
+        if ip:
+            return ip, subnet_id
+        time.sleep(10)
+    return None, None
 
 
 def wait_until_running(compute, instance_id, timeout=600):
@@ -267,6 +301,106 @@ def wait_until_running(compute, instance_id, timeout=600):
     return state
 
 
+def instance_matches_requested_shape(instance):
+    if instance.shape != SHAPE:
+        return False
+    if not IS_FLEX:
+        return True
+    config = getattr(instance, "shape_config", None)
+    if config is None or not SHAPE_CONFIGS:
+        return False
+    requested_ocpus, requested_memory = SHAPE_CONFIGS[0]
+    actual_ocpus = getattr(config, "ocpus", None)
+    actual_memory = getattr(config, "memory_in_gbs", None)
+    if actual_ocpus is None or actual_memory is None:
+        return False
+    return (
+        abs(float(actual_ocpus) - requested_ocpus) < 0.01
+        and abs(float(actual_memory) - requested_memory) < 0.01
+    )
+
+
+def instance_size_label(instance):
+    if IS_FLEX and getattr(instance, "shape_config", None):
+        config = instance.shape_config
+        return f"{config.ocpus:g} OCPU/{config.memory_in_gbs:g} GB"
+    return "fixed size"
+
+
+def confirm_instance_ready(compute, network, instance, expected_subnet_id):
+    """
+    Mark done only after confirming RUNNING, requested shape, and public IPv4
+    attached to the expected public subnet.
+    """
+    current = compute.get_instance(instance.id).data
+    if current.lifecycle_state != "RUNNING":
+        log(
+            f"Instance is {current.lifecycle_state}, not RUNNING. "
+            "The workflow will remain enabled and will check again."
+        )
+        return False
+
+    if not instance_matches_requested_shape(current):
+        log(
+            "An instance with the configured name exists, but its shape "
+            "does not match the requested configuration. No duplicate was launched."
+        )
+        send_email(
+            "OCI sniper: existing instance needs review",
+            f"An instance named {DISPLAY_NAME} exists but does not match "
+            f"the requested shape {SHAPE}. The workflow was left enabled. "
+            "Review the instance in the OCI Console before retrying.",
+        )
+        return False
+
+    public_ip, attached_subnet_id = wait_for_public_ip(
+        compute, network, current.id
+    )
+    if not public_ip:
+        log(
+            "Instance is RUNNING but no public IPv4 is attached yet. "
+            "The workflow will remain enabled; check the subnet/VNIC in OCI."
+        )
+        send_email(
+            "OCI sniper: instance has no public IPv4 yet",
+            f"The instance {DISPLAY_NAME} is RUNNING, but OCI did not return "
+            "a public IPv4 address after waiting. The workflow was left enabled. "
+            "Check that its VNIC uses the public subnet and that public IP "
+            "assignment is permitted.",
+        )
+        return False
+
+    if expected_subnet_id and attached_subnet_id != expected_subnet_id:
+        log(
+            "A public IPv4 exists, but the instance VNIC is attached to a "
+            "different subnet than OCI_SUBNET_OCID. Workflow remains enabled."
+        )
+        return False
+
+    size_label = instance_size_label(current)
+    mask(current.id)
+    mask(public_ip)
+    log(
+        f"SUCCESS: verified RUNNING instance, requested shape, and public IPv4 "
+        f"({size_label}). Sensitive connection details are sent only by email."
+    )
+    send_email(
+        "OCI instance ready - public IPv4 verified",
+        f"Your Oracle Cloud instance is ready.\n\n"
+        f"Name:      {DISPLAY_NAME}\n"
+        f"Shape:     {SHAPE} ({size_label})\n"
+        f"Region:    {OCI_CONFIG['region']}\n"
+        f"State:     RUNNING\n"
+        f"Public IP: {public_ip}\n"
+        f"OCID:      {current.id}\n\n"
+        f"Connect from Windows PowerShell with:\n"
+        f'ssh -i "$env:USERPROFILE\\.ssh\\oracle_sniper" ubuntu@{public_ip}\n'
+        f"(For Oracle Linux images, use the username 'opc' instead of 'ubuntu'.)\n",
+    )
+    set_github_output("done", "true")
+    return True
+
+
 # --------------------------------------------------------------------------- #
 # Main
 # --------------------------------------------------------------------------- #
@@ -277,13 +411,30 @@ def run():
     compute = oci.core.ComputeClient(OCI_CONFIG)
     network = oci.core.VirtualNetworkClient(OCI_CONFIG)
 
-    if find_existing_instance(compute):
-        log("Instance already exists. Nothing to do.")
-        set_github_output("done", "true")
-        return
-
     ad = pick_availability_domain(identity)
     subnet_id = pick_subnet(network)
+
+    existing = find_existing_instance(compute)
+    if existing:
+        mask(existing.id)
+        log("An instance with the requested display name already exists; verifying it.")
+        state = existing.lifecycle_state
+        if state not in ("RUNNING", "TERMINATED", "TERMINATING"):
+            state = wait_until_running(compute, existing.id)
+            existing = compute.get_instance(existing.id).data
+
+        if state in ("TERMINATED", "TERMINATING"):
+            log(f"Existing instance is {state}; a new launch attempt may proceed.")
+        elif state == "RUNNING":
+            confirm_instance_ready(compute, network, existing, subnet_id)
+            return
+        else:
+            log(
+                f"Existing instance is still {state or 'in transition'}. "
+                "No duplicate launch was attempted; the next scheduled run will recheck."
+            )
+            return
+
     image_id = pick_image(compute)
     sizes = ", ".join(f"{o:g} OCPU/{m:g} GB" for o, m in SHAPE_CONFIGS) if IS_FLEX else "fixed size"
     log(f"Region {OCI_CONFIG['region']} | {SHAPE} | trying: {sizes}")
@@ -334,36 +485,27 @@ def run():
                             f"Every size was refused with a limit error:\n{err.message}\n\n"
                             "You probably already use your free A1 quota on another instance.",
                         )
-                        set_github_output("done", "true")
+                        # A quota/limit error is not a successful server claim.
+                        # Keep the workflow enabled so it can be retried after quota changes.
                         return
                     continue
                 raise
 
             mask(inst.id)
-            log(f"Launch accepted with {size}! Waiting for RUNNING...")
+            log(f"Launch accepted with {size}. Waiting for RUNNING...")
             state = wait_until_running(compute, inst.id)
             if state in ("TERMINATED", "TERMINATING"):
-                log(f"Instance went to {state} (capacity reclaimed). Retrying.")
+                log(f"Instance went to {state}; retrying the configured launch size.")
                 continue
+            if state != "RUNNING":
+                log(
+                    f"Instance is still {state or 'in transition'} after the wait. "
+                    "No success was reported; the next scheduled run will recheck."
+                )
+                return
 
-            ip = public_ip_of(compute, network, inst.id)
-            mask(ip)
-            ip_text = ip or "(not assigned yet - check the console)"
-            log(f"SUCCESS: instance is {state}. Details sent by email (not logged).")
-            send_email(
-                "OCI instance created",
-                f"Your Oracle Cloud instance is ready.\n\n"
-                f"Name:      {DISPLAY_NAME}\n"
-                f"Shape:     {SHAPE} ({size} RAM)\n"
-                f"Region:    {OCI_CONFIG['region']}\n"
-                f"State:     {state}\n"
-                f"Public IP: {ip_text}\n"
-                f"OCID:      {inst.id}\n\n"
-                f"Connect:   ssh -i <your-private-key> ubuntu@{ip_text}\n"
-                f"(Oracle Linux images use the user 'opc' instead of 'ubuntu'.)\n\n"
-                f"The GitHub workflow will now disable itself.\n",
-            )
-            set_github_output("done", "true")
+            launched = compute.get_instance(inst.id).data
+            confirm_instance_ready(compute, network, launched, subnet_id)
             return
 
         if time.time() + wait > deadline:
