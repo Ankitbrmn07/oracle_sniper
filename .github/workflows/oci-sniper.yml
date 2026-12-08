@@ -33,6 +33,9 @@ jobs:
           python-version: "3.12"
           cache: pip
 
+      - name: Validate Oracle Sniper Python syntax
+        run: python -m py_compile oracle_sniper.py
+
       - run: pip install -r requirements.txt
 
       - name: Try to launch instance
